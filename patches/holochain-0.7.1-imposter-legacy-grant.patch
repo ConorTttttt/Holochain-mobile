@@ -1,0 +1,231 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -40,6 +40,7 @@
+ fuzzing = []
+ glacial_tests = []
+ instrument = []
++imposter-legacy-grant = []
+ only_check_wasms = ["holochain_wasm_test_utils/only_check"]
+ schema = ["holochain_conductor_api/schema"]
+ slow_tests = []
+--- a/src/core/ribosome/real_ribosome.rs
++++ b/src/core/ribosome/real_ribosome.rs
+@@ -17,6 +17,7 @@
+ use crate::core::ribosome::host_fn::capability_info::capability_info;
+ use crate::core::ribosome::host_fn::close_chain::close_chain;
+ use crate::core::ribosome::host_fn::count_links::count_links;
++#[cfg(not(feature = "imposter-legacy-grant"))]
+ use crate::core::ribosome::host_fn::create::create;
+ use crate::core::ribosome::host_fn::create_clone_cell::create_clone_cell;
+ use crate::core::ribosome::host_fn::create_link::create_link;
+@@ -90,6 +91,12 @@
+
+ pub mod module_cache;
+
++#[cfg(feature = "imposter-legacy-grant")]
++#[path = "real_ribosome/imposter_legacy_grant.rs"]
++mod imposter_legacy_grant;
++#[cfg(feature = "imposter-legacy-grant")]
++use imposter_legacy_grant::create_compatible as create;
++
+ #[cfg(any(feature = "wasmer-sys-cranelift", feature = "wasmer-sys-llvm"))]
+ mod wasmer_sys;
+
+@@ -586,6 +593,11 @@
+             let module = this.get_module_for_zome(&zome).await?;
+             if module.info().exports.contains_key(fn_name.as_ref()) {
+                 // there is a corresponding zome fn
++                let input = invocation
++                    .take_host_input()?
++                    .ok_or_else(|| RibosomeError::HostInputMissing)?;
++                #[cfg(feature = "imposter-legacy-grant")]
++                let input = imposter_legacy_grant::validation_input(&call_context, input)?;
+                 let context_key = Self::next_context_key();
+                 let instance_with_store =
+                     this.build_instance_with_store(ribosome, module, context_key, &zome.name.0)?;
+@@ -600,9 +612,6 @@
+                 #[cfg(any(feature = "wasmer-sys-cranelift", feature = "wasmer-sys-llvm"))]
+                 wasmer_sys::reset_metering_points(instance_with_store.clone());
+
+-                let input = invocation
+-                    .take_host_input()?
+-                    .ok_or_else(|| RibosomeError::HostInputMissing)?;
+                 let instance_with_store_clone = instance_with_store.clone();
+                 let start = std::time::Instant::now();
+                 let result = tokio::task::spawn_blocking(move || {
+--- /dev/null
++++ b/src/core/ribosome/real_ribosome/imposter_legacy_grant.rs
+@@ -0,0 +1,173 @@
++//! Translate the private init grant from the exact released Imposter 0.7.0 coordinator.
++
++use crate::core::ribosome::{
++    host_fn::create::create, CallContext, HostContext, Ribosome, RibosomeError,
++};
++use holochain_types::prelude::*;
++use holochain_wasmer_host::prelude::*;
++use serde::{Deserialize, Serialize};
++use std::{collections::HashSet, sync::Arc};
++use wasmer::RuntimeError;
++
++// Holochain WasmHash of game.wasm SHA-256 0ef56c0d732275d7c23331fd9e8d85e0c535f4b40b88e529cb55400db4e0b4fa.
++const RELEASED_GAME_WASM: &str = "uhCokLl-sF7QUprvRopHJO-tBNfWbHMHwIJMrm4uemmQJN6GaHcEx";
++// Holochain WasmHash of game_integrity.wasm in the same verified bundle.
++const RELEASED_INTEGRITY_WASM: &str = "uhCokpTNbLVfWwETh4uYjXAqPXbVAjwIqiJwMx_8mYyw3Bm51z-R5";
++const FUNCTIONS: [&str; 8] = [
++    "recv_remote_signal",
++    "provide_role",
++    "ping",
++    "provide_tasks",
++    "host_cut_lights",
++    "host_cut_comms",
++    "host_close_doors",
++    "host_start_crisis",
++];
++
++#[derive(Debug, Deserialize)]
++#[serde(untagged)]
++pub(super) enum CreateInputVersion {
++    Current(CreateInput),
++    ImposterLegacy(LegacyCreate),
++}
++
++#[derive(Debug, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub(super) struct LegacyCreate {
++    entry_location: EntryDefLocation,
++    entry_visibility: EntryVisibility,
++    entry: LegacyEntry,
++    chain_top_ordering: ChainTopOrdering,
++}
++
++#[derive(Debug, Deserialize, Serialize)]
++#[serde(tag = "entry_type", content = "entry", deny_unknown_fields)]
++enum LegacyEntry {
++    CapGrant(LegacyGrant),
++}
++
++#[derive(Debug, Deserialize, Serialize)]
++#[serde(deny_unknown_fields)]
++struct LegacyGrant {
++    tag: String,
++    access: LegacyAccess,
++    functions: GrantedFunctions,
++}
++
++#[derive(Debug, Deserialize, Serialize)]
++#[serde(
++    tag = "type",
++    content = "value",
++    rename_all = "snake_case",
++    deny_unknown_fields
++)]
++enum LegacyAccess {
++    Unrestricted,
++}
++
++pub(super) fn create_compatible(
++    ribosome: Arc<Ribosome>,
++    context: Arc<CallContext>,
++    input: CreateInputVersion,
++) -> Result<ActionHash, RuntimeError> {
++    let input = match input {
++        CreateInputVersion::Current(input) => input,
++        CreateInputVersion::ImposterLegacy(input) => translate(&context, input)?,
++    };
++    create(ribosome, context, input)
++}
++
++fn translate(context: &CallContext, input: LegacyCreate) -> Result<CreateInput, RuntimeError> {
++    let coordinator_matches = matches!(
++        &context.zome.def,
++        ZomeDef::Wasm(wasm) if wasm.wasm_hash.to_string() == RELEASED_GAME_WASM
++    );
++    let LegacyEntry::CapGrant(grant) = input.entry;
++    let LegacyAccess::Unrestricted = grant.access;
++    if !coordinator_matches
++        || context.zome.name.to_string() != "game"
++        || context.function_name().to_string() != "init"
++        || !matches!(context.host_context(), HostContext::Init(_))
++        || input.entry_location != EntryDefLocation::CapGrant
++        || input.entry_visibility != EntryVisibility::Private
++        || input.chain_top_ordering != ChainTopOrdering::Strict
++        || !is_released_grant(&grant.tag, &grant.functions)
++    {
++        return Err(wasm_error!(WasmErrorInner::Host(
++            "Unrecognized Imposter legacy capability grant".into()
++        ))
++        .into());
++    }
++    Ok(CreateInput::new(
++        EntryDefLocation::CapGrant,
++        EntryVisibility::Private,
++        Entry::CapGrant(CapGrant::new_zome_call_grant(
++            grant.tag,
++            GrantConstraint::Unrestricted,
++            grant.functions,
++        )),
++        ChainTopOrdering::Strict,
++    ))
++}
++
++fn is_released_grant(tag: &str, functions: &GrantedFunctions) -> bool {
++    let expected: HashSet<_> = FUNCTIONS
++        .into_iter()
++        .map(|name| (ZomeName::from("game"), FunctionName::from(name)))
++        .collect();
++    tag == "remote-signals" && *functions == GrantedFunctions::Listed(expected)
++}
++
++#[derive(Debug, Serialize)]
++enum LegacyValidationOp {
++    CreateEntry {
++        action: SignedHashed<Action>,
++        entry: LegacyEntry,
++    },
++}
++
++/// Only the local CreateEntry validation callback receives the private grant bytes.
++/// Keep the normal host validation and present that grant in the pinned guest's layout.
++pub(super) fn validation_input(
++    context: &CallContext,
++    input: ExternIO,
++) -> Result<ExternIO, RibosomeError> {
++    let integrity_matches = matches!(
++        &context.zome.def,
++        ZomeDef::Wasm(wasm) if wasm.wasm_hash.to_string() == RELEASED_INTEGRITY_WASM
++    );
++    if !integrity_matches
++        || context.zome.name.to_string() != "game_integrity"
++        || context.function_name().to_string() != "validate"
++        || !matches!(context.host_context(), HostContext::Validate(access) if access.is_inline)
++    {
++        return Ok(input);
++    }
++    let Op::CreateEntry(CreateEntry {
++        action,
++        entry: Entry::CapGrant(grant),
++    }) = input.decode()?
++    else {
++        return Ok(input);
++    };
++    let CapGrant {
++        tag,
++        constraint: GrantConstraint::Unrestricted,
++        capability: Capability::ZomeCall(ZomeCallGrant { functions }),
++    } = grant
++    else {
++        return Ok(input);
++    };
++    if !is_released_grant(&tag, &functions) {
++        return Ok(input);
++    }
++    let entry = LegacyEntry::CapGrant(LegacyGrant {
++        tag,
++        access: LegacyAccess::Unrestricted,
++        functions,
++    });
++    Ok(ExternIO::encode(LegacyValidationOp::CreateEntry {
++        action,
++        entry,
++    })?)
++}

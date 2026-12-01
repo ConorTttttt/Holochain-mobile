@@ -3506,6 +3506,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "imposter-android-native"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "h2hc-conductor",
+ "h2hc-p2p",
+ "h2hc-protocol",
+ "holochain",
+ "holochain_conductor_api",
+ "holochain_keystore",
+ "jni 0.21.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sodoken",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "indexmap"
 version = "1.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

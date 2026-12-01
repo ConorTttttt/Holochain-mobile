@@ -1,0 +1,64 @@
+# Imposter Android acceptance
+
+## Verified release inputs
+
+Use the disposable browser acceptance fixture from GitHub Actions artifact `15336628212`. The fixture is host-bound to an ephemeral CI identity. It supports local bundle compatibility checks. A live mixed-client test needs a newly enrolled browser host and the exact associated bundle on every participant.
+
+| Check | Result |
+| --- | --- |
+| Release archive SHA-256 | `fbb9b08d5b41fdea49d23dc2a4194fa8d9f8a1f31e2ed4dca1670b11ef58f561` |
+| Extracted `fixture/release-manifest.json` SHA-256 | `9754129b187281cac0bec30f2daedd3c8c4a37836fc902b2e86c647d468264e3` |
+| Exact hApp SHA-256 | `9b6f06305fbaf10714c7d6cc340eb2b66e55108b2173775cf170c49010135e83` |
+| Native DNA hash | `uhC0kV8jPGzVaSfbb91Ak_m8sYfUbMxXXvLClSjpH7gdeAZ2Fdv6c` |
+| Host agent | `uhCAkJqn-bgYamyofw6DL9yEgT0EA3-iNFAzyX3p4-nanOM8hs4FA` |
+| Network seed | `g1.uhCAkJqn-bgYamyofw6DL9yEgT0EA3-iNFAzyX3p4-nanOM8hs4FA.1655554a51d87f1855086f28b58d8475` |
+| Archive and fixture file inventories | Both `SHA256SUMS` checks passed. The embedded DNA matched the standalone bundle, and both Wasm hashes matched the release record. |
+| Reviewed gateway, authenticated mode on numeric loopback | `/health` returned 200, `/ws` returned 400 without upgrade headers, and `/conductor/v1` returned 404. Reapplying the review patch reproduced source tree `1d51b4dcecbcbf580d1c220f1b383fa3479c41d5`. |
+| Browser cryptography control | The pinned Node 22.22.0 passed all 13 tests in the canonical, native-role and private-role vector suites on gameplay commit `8dc851e`. |
+| Release input rejection | The verifier refused a modified hApp and a modified release manifest. |
+
+[Browser acceptance artifact](https://github.com/ConorTttttt/imposter-holochain/actions/runs/46326383506/artifacts/15336628212) · [Release record](https://github.com/ConorTttttt/imposter-holochain/blob/0f3a92d458ebc87526a5e17b7b9d4c2cba950585/release/browser-alpha/private-alpha-1.json)
+
+## Local native probe
+
+Build with the mobile project's locked, patched dependencies. Run with a new app-private data path and secret per fixture identity.
+
+```sh
+REL=/absolute/path/to/extracted/fixture
+MANIFEST_SHA=9754129b187281cac0bec30f2daedd3c8c4a37836fc902b2e86c647d468264e3
+python3 scripts/verify-imposter-apk.py --release "$REL" --manifest-sha256 "$MANIFEST_SHA"
+bash scripts/vendor-holochain.sh
+cargo build --locked -p imposter-android-native --bin imposter-native-probe
+
+python3 scripts/test-imposter-native-probe.py "$REL"
+```
+
+The probe calls the pinned game's local `game.ping` through the Holochain conductor. This checks Wasm execution independently of the transport. For a network test with the prototype linker, the CLI also accepts a numeric loopback `ws://…/conductor/v1` URL and its pinned public key. That mode additionally attempts a `get_game_state` read. Run it with disposable local services only.
+
+Linux x86-64 acceptance passed with Rust 1.96.1 and the locked Wasmi build. The exact hApp installed and ran its released coordinator and integrity Wasm. The first process completed in 11.926 s and the resumed process in 8.167 s, including the local call and shutdown. These are Linux probe measurements.
+
+- The first and resumed processes reported `uhCAkmBlO4_cN0DSAu9kChkK4Sa9gv-z8w7iDjoBV0Vhv8ioTyl3p`. The second fixture produced `uhCAkhDihHOFjNAHYq1dPMzZ4gIeZPjh6nb92GbIDepQAP2vUsKUj`. Both reported the exact fixture DNA, seed and independent host.
+- The tampered bundle was rejected before creating conductor data. A wrong passphrase was rejected by the Lair startup path. With identity metadata withheld, startup refused to generate a replacement. Restoring the original metadata recovered the same agent and passed the local Wasm call again.
+- Earlier attempts are recorded in the architecture notes. The initial host rejected the 0.7.0 grant layout. A create-side translation alone still failed inline validation. The verified candidate translates the pinned guest ABI in both directions.
+
+## Android probe
+
+Use NDK r27c, API 26 for JNI, SDK Platform 35, Build Tools 35.0.0 and Gradle 8.9. Compile serially. On a systemd development host, run the build in its own scope with `MemoryHigh=3G`, `MemoryMax=4G` and `MemorySwapMax=0` while emulator workloads are idle.
+
+```sh
+rustup target add x86_64-linux-android
+ANDROID_ABIS=x86_64 bash scripts/build-imposter-apk.sh "$REL" "$MANIFEST_SHA"
+```
+
+For ARM64 use `rustup target add aarch64-linux-android` and `ANDROID_ABIS=arm64-v8a`. With a disposable emulator, explicitly select its serial, install the probe with `adb -s SERIAL install -r`, launch `dev.holochain.imposter.mobile/.MainActivity`, record the public agent and DNA, force-stop the package and launch it again. Confirm the same agent, DNA and a successful local ping, with the identity marked restored. Preserve app data between launches.
+
+## Remaining integration gates
+
+| Gate | Required evidence |
+| --- | --- |
+| Authenticated native network | Additive gateway candidate, signed admission and reconnect, browser-hosted Lobby lookup and exact join, authoritative roster agreement and a second native write after restart. Local disconnect preserves the seat on the pinned release. |
+| Encrypted roles | Native public vector execution, genuine browser host and browser/Android guests, common RoleCommit, local HPKE proof, tampering and replay rejection, epoch rotation and revocation. |
+| Complete games | Three and four players, multiple independent Android instances, consecutive games, network loss, gateway restart and suspend/resume. All clients agree on the native terminal result. |
+| Voice and performance | Decode audio with increasing RTP counters on both direct ICE and forced TURN. Measure APK size, install and startup, idle and active RSS/CPU, zome/lobby/movement latency, frame rate, traffic, voice overhead and suspend recovery. Measure battery on physical hardware. |
+
+Original desktop interoperability has its own PeerKit and role protocol gates.

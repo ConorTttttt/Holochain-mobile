@@ -14,6 +14,11 @@ prototypes/h2hc-linker/target
 /android/turbo-kart-mobile/build/
 /android/turbo-kart-mobile/app/src/main/assets/
 /android/turbo-kart-mobile/app/src/main/jniLibs/
+/android/imposter-mobile/.gradle/
+/android/imposter-mobile/.kotlin/
+/android/imposter-mobile/local.properties
+/android/imposter-mobile/app/build/
+/android/imposter-mobile/build/
 
 # Python validation caches.
 __pycache__/
