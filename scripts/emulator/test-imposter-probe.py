@@ -60,7 +60,7 @@ def run_suite(adb, serial, apk, deployment, physical_device=False):
     resumed = launch_and_wait()
     if resumed["state"] != "Restored" or resumed["agent"] != first["agent"]:
         raise ValueError("The same Android identity must survive force-stop and relaunch")
-    return {"model": model, "physical_device": physical_device, "first": first, "resumed": resumed}
+    return {"serial": serial, "model": model, "physical_device": physical_device, "first": first, "resumed": resumed}
 
 
 def main():
