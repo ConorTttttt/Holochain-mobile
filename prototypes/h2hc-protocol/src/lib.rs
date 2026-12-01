@@ -272,6 +272,8 @@ pub enum Call {
     /// Kitsune2 needs this agent info signed. The phone checks the fields and
     /// signs `serde_json::to_string(&agent_info)`, the bytes Kitsune2 signs.
     SignAgentInfo { agent_info: kitsune2_api::AgentInfo },
+    /// An opt-in, single-use challenge for one native cell registration.
+    NativeAdmission(NativeAdmissionChallenge),
 }
 
 /// Phone to linker answers.
@@ -279,6 +281,32 @@ pub enum Call {
 pub enum Reply {
     CallRemote(SerializedBytes),
     AgentInfoSignature(Signature),
+    NativeAdmissionSignature(Signature),
+}
+
+/// Domain-separated proof of possession scoped to one linker and cell.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NativeAdmissionChallenge {
+    pub linker: LinkerId,
+    pub dna: DnaHash,
+    pub agent: AgentPubKey,
+    pub nonce: [u8; 32],
+    pub expires_at_ms: i64,
+}
+
+/// Maximum lifetime of a native admission challenge in milliseconds.
+pub const NATIVE_ADMISSION_LIFETIME_MS: i64 = 10_000;
+
+impl NativeAdmissionChallenge {
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut bytes = b"imposter/h2hc/native-registration/v1\0".to_vec();
+        bytes.extend_from_slice(&self.linker.0);
+        bytes.extend_from_slice(self.dna.get_raw_39());
+        bytes.extend_from_slice(self.agent.get_raw_39());
+        bytes.extend_from_slice(&self.nonce);
+        bytes.extend_from_slice(&self.expires_at_ms.to_be_bytes());
+        bytes
+    }
 }
 
 /// Linker to phone hints. A missed notification loses nothing durable.
