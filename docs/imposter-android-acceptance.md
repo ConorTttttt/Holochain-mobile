@@ -146,3 +146,27 @@ ADB started after initialization of its private configuration directory and repo
 The follow-up x86-64 software AVD used a separate shared-memory `ANDROID_AVD_HOME`, a copied Imposter hardware profile, a 2 GiB userdata setting, and the emulator's `-partition-size 2048` option. Emulator 37.3.10 passed its initial disk check and then still required 7,372.80 MB for userdata. The largest available writable mount reported 3,969.43 MB free at launch. The emulator stopped before Android boot. The smaller setting and writable mount were insufficient for this image. Android launch and force-stop verification therefore remain open for both ABIs.
 
 Linux build binary SHA-256 values were `702fd64e88692d43ba247755051830d6d84528959ba24af013681142a18fe9d2` for the probe and `4cbbdc10cd38612f44129c6d8443a8bf9e5c5335ecc2368ac3507157ccdf775e` for the gateway. These are the local unoptimised diagnostic builds.
+
+## Phase 3 partial progress — frontend contract and fixture recovery
+
+The starting Android commit was `a978600b294be05e2338086424b0d505cacdb7ad`; Draft PR #2 and the separate gateway branch at `8954a47e305952272ff15a7391489f26b0efc058` were verified. This increment does not change the native runtime, reviewed gateway, hApp, APKs or deployment identities.
+
+### Fixture recovery source review
+
+The pinned installer harness defines both `bootstrap_url` and `relay_url` as `https://dev-test-bootstrap2.holochain.org/` in `TEST_NETWORK` and passes them to the native authority commands and fixture public config. See [the exact harness](https://github.com/ConorTttttt/imposter-holochain/blob/123b94521cffc8243304b590649367e7076b420a/ci/alpha-operator/mixed-browser-run.py#L37-L39). The [installer troubleshooting guide](https://github.com/ConorTttttt/imposter-holochain/blob/123b94521cffc8243304b590649367e7076b420a/docs/server-troubleshooting.md#L23) identifies the pinned Iroh embedded-root limitation. Importing the local HTTPS gateway CA into the browser or setting the native guest WSS trust anchor does not configure Iroh's relay trust.
+
+The Phase 2 record already reports that this same CI relay was rejected from the prior environment, so the source confirmation is not a new connectivity pass. Reproduce the accepted fixture on a network-capable isolated runner; inspect the actual hostname, leaf and intermediates from that runner, and require independently logged native authority and gateway Iroh handshakes and full storage/target arcs. Keep TLS verification enabled. Use a fresh genuine HWC host profile and a new host-bound fixture with unchanged reviewed Wasm and independently recorded manifest/seed/DNA. Do not substitute the archived host key, or reuse the archived fixture for a newly bound host.
+
+The pinned release has no native seat-removal function. For the requested leave/restart acceptance, prove local disconnect and selection closure, then reopen the same native seat and join a second independently created Lobby. Do not claim authoritative seat removal; that would require a separately reviewed game change.
+
+### Executed frontend contract tests
+
+At source commit `39b2deb3cefb49758f57e15273478956bea66d82`, run:
+
+```sh
+node --test mobile/imposter-bridge/guest-adapter.test.mjs
+```
+
+Node 22.16.0 on Linux passed all nine tests (0 failures): identity/app info and truthful readiness, typed guest lobby operations, denial of host/role/signing/arbitrary calls, invalid inputs, wrong DNA/identity, bounded pending work and disposal, out-of-order/duplicate replies, malformed response and timeout. The test uses a local Node MessageChannel with a test responder. It establishes only the frontend contract, not native calls, real network admission, encrypted role delivery or Android execution. The uploaded source and test blobs were compared with the locally executed Git object hashes: `def3e0d47555f1af661cd855565e10dca5a63407` and `8009da4159300bbfae40c9e1dfd1a714bc0fe444`.
+
+This execution environment had GitHub connector access but no Rust compiler, Android SDK, original test worktree, attached device or direct GitHub DNS/network access from the shell. No native build, fresh browser fixture, DHT readiness, mixed Lobby, live browser regression, native HPKE vector run or Android runtime acceptance was performed in this increment. The new adapter remains unconnected to the native runtime and APK. The earlier 207 gateway tests and diagnostic APK results remain historical Phase 2 evidence and were not rerun.

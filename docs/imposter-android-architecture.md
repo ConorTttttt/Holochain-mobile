@@ -79,3 +79,20 @@ The reviewed gateway source and upstream linker revision `cab242d32c988fe5e4e9fd
 Typed transport checks bind reads and writes to one DNA and one admitted writer. Native public DHT reads can look up public records from multiple Lobbies in that DNA. The probe pins the Lobby action and verifies its DNA, host, seed and code before calling the pinned `join_browser_lobby` zome. It checks the returned `PlayerJoin` author, agent and Lobby, then checks that the local authoritative view contains that exact join. Host-side confirmation must read the same acceptable `PlayerJoin` independently. The pinned zome exposes no seat removal. Closing the connection withdraws the zero-arc proxy and preserves the DHT seat.
 
 The published fixture is bound to a disposable CI host whose signing key is absent from the archive. Its exact hApp is suitable for testing native admission and local execution. Mixed-client acceptance needs either the original disposable host or a fresh browser-enrolled fixture with these pinned Wasm artifacts, an explicitly recorded new host binding, and one exact hApp/DNA shared by the browser, native guest and authorities. The gateway remains at Holochain 0.7.0 and Kitsune2 0.5.0. The native runtime remains on Holochain 0.7.1 with Wasmi. [Gateway candidate](https://github.com/ConorTttttt/imposter-holochain/blob/8954a47e305952272ff15a7391489f26b0efc058/ci/sabotage/native-conductor-gateway.md)
+
+## Phase 3 guest frontend contract (staging only)
+
+The module `mobile/imposter-bridge/guest-adapter.mjs` introduces a guest-only compatibility facade for the pinned browser gameplay page. It takes an already established, trusted MessagePort and a pinned deployment DNA and HTTPS gateway origin. It does not install a page global, load remote content, open a network connection or implement a native dispatcher.
+
+| Browser-facing operation | Typed native message | Native requirement before enabling |
+| --- | --- | --- |
+| `connect`, `myPubKey`, `appInfo` | `connect`, `app_info` | Return the actual verified installed cell and Lair agent. No frontend-generated identity. |
+| `getConnectionStatus`, `getNetworkStatus`, `configureNetwork` | `connection_status`, `network_status`, `reconnect` | Report actual connection, admission and registration state. Reconnect only to the native-pinned gateway. |
+| `get_selected_browser_lobby` | `selected_lobby` | Read the trusted native selection. |
+| `get_browser_game_state` | `selected_lobby_state` | Validate exact selected Lobby and membership natively; return only a sanitized public/own-player view. |
+| `join_browser_lobby` | `join_lobby_by_code` | Resolve the real DHT index, verify the native Lobby, expected host and code before calling the existing exact-action join path. |
+| `reopen_browser_lobby` | `reopen_joined_lobby` | Verify an existing native seat for this agent and exact Lobby before selecting it. |
+
+The facade validates request shape, action/agent/DNA hash prefixes and lengths, lobby code, display name and the pinned endpoint. It limits requests to 4 KiB, replies to 256 KiB and outstanding calls to eight. It correlates out-of-order replies and rejects pending calls when the port is disposed. These are frontend contract checks, not cryptographic validation or native authorization. A local timeout does not cancel an already committed native write; reconcile the native seat before retrying. The eventual native dispatcher must independently enforce its allowlist, exact cell/round binding, origin, leases, frame and queue bounds, result projection and lifecycle cancellation.
+
+All host-only operations, application installation, arbitrary zome calls, signing, private role reads, kill/sabotage and other gameplay writes remain unavailable through this staged facade. Do not enable them by loosening the default deny branch. HPKE verification, mobile relay-origin admission, native dispatcher, APK asset staging and WebView wiring are separate gates.
