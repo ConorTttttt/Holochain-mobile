@@ -2,6 +2,8 @@
 
 The Android alpha targets the browser release. The APK embeds a zero-arc Holochain conductor running Wasmi, an independent Lair identity and the same host-bound Imposter hApp used by the browser. The browser-playable milestone also requires native DHT authorities, the Imposter gateway and the existing authenticated gameplay and voice relay.
 
+The upstream Imposter Android groundwork at `827f11e6bf4ff0f6bbefb39aeed27af9486d2367` prototypes a Tauri interface for the original desktop game and leaves its native game backend disconnected. Its joystick is a reuse candidate for the browser map. The Imposter browser integration uses the Kotlin/JNI shell patterns from the newer Turbo Kart mobile baseline. [Existing Imposter mobile groundwork](https://github.com/ConorTttttt/imposter-holochain/tree/827f11e6bf4ff0f6bbefb39aeed27af9486d2367/apps/imposter-mobile)
+
 ## Release baseline
 
 | Component | Revision or checksum |
@@ -25,6 +27,8 @@ The Imposter native crate opts into a vendor patch for this one grant. It pins t
 ## Gateway compatibility
 
 The reviewed Imposter executable is built from the upstream linker plus `ci/sabotage/gameplay-gateway.patch`. Its browser transport uses challenge authentication and exact DNA/agent registration on `/ws`, and scoped HTTP routes for DHT and Kitsune. The mobile HcP2p adapter speaks binary MessagePack frames on `/conductor/v1`. The mobile path carries native Holochain wire types, signs publish-custody receipts and queues validation receipts across disconnects. The two request types and receipt systems require separate handlers.
+
+Both linker lockfiles resolve Holochain transport types 0.7.0 and Kitsune2 0.5.0. The mobile client lockfile uses 0.7.1 types and Kitsune2 0.5.2. Gateway integration must test actual frames and native authority reads and receipts across those versions. The mobile WebSocket transport currently has no TLS feature enabled. The production client needs a TLS-verifying `wss` connector in addition to the new authenticated route.
 
 | Behavior | Reviewed Imposter gateway | Mobile prototype | Required integration |
 | --- | --- | --- | --- |

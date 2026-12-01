@@ -7,6 +7,7 @@ android {
     namespace = "dev.holochain.imposter.mobile"
     compileSdk = 35
     buildToolsVersion = "35.0.0"
+    ndkVersion = "27.2.12479018"
     defaultConfig {
         applicationId = "dev.holochain.imposter.mobile"
         minSdk = 26

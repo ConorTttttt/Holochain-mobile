@@ -13,7 +13,7 @@ Use the disposable browser acceptance fixture from GitHub Actions artifact `1533
 | Host agent | `uhCAkJqn-bgYamyofw6DL9yEgT0EA3-iNFAzyX3p4-nanOM8hs4FA` |
 | Network seed | `g1.uhCAkJqn-bgYamyofw6DL9yEgT0EA3-iNFAzyX3p4-nanOM8hs4FA.1655554a51d87f1855086f28b58d8475` |
 | Archive and fixture file inventories | Both `SHA256SUMS` checks passed. The embedded DNA matched the standalone bundle, and both Wasm hashes matched the release record. |
-| Reviewed gateway, authenticated mode on numeric loopback | `/health` returned 200, `/ws` returned 400 without upgrade headers, and `/conductor/v1` returned 404. Reapplying the review patch reproduced source tree `1d51b4dcecbcbf580d1c220f1b383fa3479c41d5`. |
+| Reviewed gateway, authenticated mode on numeric loopback | `/health` returned 200. A WebSocket upgrade returned 101 on `/ws` and 404 on `/conductor/v1`. Reapplying the review patch reproduced source tree `1d51b4dcecbcbf580d1c220f1b383fa3479c41d5`. |
 | Browser cryptography control | The pinned Node 22.22.0 passed all 13 tests in the canonical, native-role and private-role vector suites on gameplay commit `8dc851e`. |
 | Release input rejection | The verifier refused a modified hApp and a modified release manifest. |
 
@@ -39,6 +39,8 @@ Linux x86-64 acceptance passed with Rust 1.96.1 and the locked Wasmi build. The 
 
 - The first and resumed processes reported `uhCAkmBlO4_cN0DSAu9kChkK4Sa9gv-z8w7iDjoBV0Vhv8ioTyl3p`. The second fixture produced `uhCAkhDihHOFjNAHYq1dPMzZ4gIeZPjh6nb92GbIDepQAP2vUsKUj`. Both reported the exact fixture DNA, seed and independent host.
 - The tampered bundle was rejected before creating conductor data. A wrong passphrase was rejected by the Lair startup path. With identity metadata withheld, startup refused to generate a replacement. Restoring the original metadata recovered the same agent and passed the local Wasm call again.
+- The expanded suite also rejected a mismatched host binding and a different network seed before creating conductor state.
+- A disposable bundle with a byte-different coordinator and the same DNA was refused the legacy grant even after recomputing the fixture checksum. This exercised the coordinator Wasm hash guard independently of bundle checksum validation.
 - Earlier attempts are recorded in the architecture notes. The initial host rejected the 0.7.0 grant layout. A create-side translation alone still failed inline validation. The verified candidate translates the pinned guest ABI in both directions.
 
 ## Android probe
@@ -50,7 +52,15 @@ rustup target add x86_64-linux-android
 ANDROID_ABIS=x86_64 bash scripts/build-imposter-apk.sh "$REL" "$MANIFEST_SHA"
 ```
 
-For ARM64 use `rustup target add aarch64-linux-android` and `ANDROID_ABIS=arm64-v8a`. With a disposable emulator, explicitly select its serial, install the probe with `adb -s SERIAL install -r`, launch `dev.holochain.imposter.mobile/.MainActivity`, record the public agent and DNA, force-stop the package and launch it again. Confirm the same agent, DNA and a successful local ping, with the identity marked restored. Preserve app data between launches.
+The x86-64 debug APK built successfully with Rust 1.96.1, OpenJDK 21.0.13 and the Android tools above. This resource-limited probe build used `CARGO_PROFILE_RELEASE_OPT_LEVEL=0` and `CARGO_PROFILE_RELEASE_STRIP=symbols`. It is **106,776,005 bytes** with SHA-256 `272ad8a67b862b33bd84412e5763d4b0c026c455a48298c83beca69f59157e69`. The verifier checked the app ID and launcher, exact packaged deployment and hApp bytes, x86-64 JNI library, 16 KiB ELF and APK alignment, and the APK v2 signature. The Android library exports the launcher bridge and depends only on the Android system libraries libc, libdl, liblog and libm.
+
+For ARM64 use `rustup target add aarch64-linux-android` and `ANDROID_ABIS=arm64-v8a`. With a disposable `Imposter_API35` emulator, select its serial and run the probe acceptance script. It installs with `adb install -r` and confirms the public agent, DNA and local Wasm ping before and after a force-stop. It preserves app data between launches.
+
+```sh
+python3 scripts/emulator/test-imposter-probe.py --serial emulator-5554 \
+  --apk android/imposter-mobile/app/build/outputs/apk/debug/app-debug.apk \
+  --deployment "$REL/frontend/deployment.json"
+```
 
 ## Remaining integration gates
 

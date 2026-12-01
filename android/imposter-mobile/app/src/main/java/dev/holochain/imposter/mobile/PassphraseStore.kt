@@ -16,8 +16,7 @@ import javax.crypto.spec.GCMParameterSpec
  * A persistent random Lair unlock secret, encrypted with an Android Keystore
  * AES-GCM key. Neither secret nor master key is written to source or assets.
  *
- * Prototype limitations: no cross-device recovery or account migration yet;
- * app data must not be cleared if the player wishes to retain their identity.
+ * Keep the app data to retain the device identity between launches.
  * Backups are disabled because Android Keystore keys cannot be copied between
  * devices. Missing key/ciphertext fails closed instead of minting an identity.
  */
@@ -29,7 +28,7 @@ internal class PassphraseStore(private val context: Context) {
         val previous = store.getKey(ALIAS, null) as? SecretKey
         if (previous != null) return previous
         check(!ciphertextExists) {
-            "Android Keystore key is missing. Preserve the existing data; no new identity created."
+            "Android Keystore key is missing. Preserve the existing data."
         }
         val generator = KeyGenerator.getInstance(
             KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore"
@@ -51,12 +50,12 @@ internal class PassphraseStore(private val context: Context) {
         val existing = prefs.getString(CIPHER, null)
         val iv = prefs.getString(IV, null)
         check((existing == null) == (iv == null)) {
-            "Incomplete encrypted Lair secret; refusing to reset identity."
+            "The encrypted Lair secret is incomplete. Preserve the existing identity data."
         }
         if (existing == null) {
             val conductor = File(context.filesDir, "conductor")
             check(!conductor.exists() || conductor.list()?.isEmpty() == true) {
-                "Existing conductor state but no unlock secret; refusing to reset identity."
+                "The existing conductor requires its original unlock secret."
             }
         }
         val key = masterKey(existing != null)

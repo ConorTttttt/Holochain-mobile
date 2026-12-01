@@ -28,10 +28,10 @@ def run_suite(probe, release):
             file.touch(mode=0o600, exist_ok=False)
             file.write_bytes(os.urandom(48))
 
-        def probe_once(name, conductor=data, passphrase=secret, bundle=happ, expected_error=None):
+        def probe_once(name, conductor=data, passphrase=secret, bundle=happ, settings=manifest, expected_error=None):
             started = time.monotonic()
             result = subprocess.run(
-                [probe, conductor, passphrase, bundle, manifest],
+                [probe, conductor, passphrase, bundle, settings],
                 capture_output=True, text=True, timeout=60,
             )
             evidence[name] = {"seconds": round(time.monotonic() - started, 3)}
@@ -70,6 +70,13 @@ def run_suite(probe, release):
         rejected = root / "rejected"
         probe_once("tampered_bundle", rejected, bundle=tampered, expected_error="checksum differs")
         require(not rejected.exists(), "Invalid input created conductor data")
+        wrong_host = root / "wrong-host.json"
+        wrong_host.write_text(json.dumps({**deployment, "host_agent_pub_key": independent["agent"]}))
+        probe_once("wrong_host", rejected, settings=wrong_host, expected_error="network seed does not bind")
+        wrong_seed = root / "wrong-seed.json"
+        wrong_seed.write_text(json.dumps({**deployment, "network_seed": deployment["network_seed"] + "a"}))
+        probe_once("wrong_seed", rejected, settings=wrong_seed, expected_error="resolved DNA or network seed differs")
+        require(not rejected.exists(), "Mismatched deployment created conductor data")
         probe_once("wrong_secret", passphrase=other_secret, expected_error="start native Wasmi conductor and Lair")
         identity = data / "imposter-identity.json"
         preserved = root / "preserved-identity.json"
