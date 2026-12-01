@@ -74,3 +74,63 @@ Android launch and force-stop acceptance are still pending. The host has no `/de
 | Voice and performance | Decode audio with increasing RTP counters on both direct ICE and forced TURN. Measure APK size, install and startup, idle and active RSS/CPU, zome/lobby/movement latency, frame rate, traffic, voice overhead and suspend recovery. Measure battery on physical hardware. |
 
 Original desktop interoperability has its own PeerKit and role protocol gates.
+
+## Phase 2 verification commands
+
+The candidate gateway is built by applying the reviewed patch and then the separate native overlay. The candidate source tree is `1f4b637d45fed4b8b89e1be68843dd6bd186ff5d`, based on reviewed tree `1d51b4dcecbcbf580d1c220f1b383fa3479c41d5` at upstream `cab242d32c988fe5e4e9fd06ebc82ed043541aa2`. The existing release artifact and browser pins are unchanged. [Separate gateway review branch](https://github.com/ConorTttttt/imposter-holochain/tree/feat/imposter-android-gateway)
+
+```sh
+cargo +1.96.1 build --locked -p imposter-android-native --bin imposter-native-probe
+python3 scripts/test-imposter-gateway-probe.py \
+  --probe target/debug/imposter-native-probe \
+  --linker /absolute/path/to/candidate/target/debug/h2hc-linker \
+  --release "$REL" --verified-tls
+```
+
+This loopback test uses the exact published hApp and creates isolated gateway databases and an independent Lair guest. It records the gateway's native registration and the conductor's explicit Join acknowledgement. It uses a closed loopback bootstrap endpoint, so this fixture does not exercise DHT authorities or a browser-hosted Lobby. The optional WSS check terminates TLS at a local fixture proxy, rejects an unknown CA and wrong certificate name, and uses an explicit DER trust anchor for the valid case.
+
+For a mixed-client run, launch the existing Imposter authorities, relay and the genuine HWC host using the same verified fixture. Obtain the host's native Lobby action and code. Preinstall the archived hApp in the native probe offline, then admit only the probe's public agent key through the private gateway. Use a trusted WSS endpoint and the public receipt key printed by the gateway. For the reviewed fixture’s private TLS proxy, set `IMPOSTER_GATEWAY_CA_DER` to its separately verified CA certificate in DER format. The probe still checks the server certificate chain and hostname.
+
+```sh
+target/debug/imposter-native-probe "$GUEST_DATA" "$GUEST_PASSPHRASE" \
+  "$REL/frontend/imposter-browser-poc.happ" "$REL/frontend/deployment.json" \
+  --gateway "$NATIVE_WSS_URL" "$LINKER_PUBLIC_KEY" \
+  "$LOBBY_ACTION" "$LOBBY_CODE" "Linux guest"
+```
+
+Compare the probe's `lobby`, `seats` and `join_action` with the browser host's separate `get_authoritative_game_view` query. Record both client results with the exact deployment DNA. Process shutdown closes the network session and leaves the native seat record intact. Repeat with the same data and passphrase and a new browser-hosted Lobby when it is available.
+
+### Galaxy S23 diagnostic
+
+Select the physical device explicitly with `adb devices -l`. Keep the same APK signer when updating an installed probe. The following script checks the target model and ARM64 ABI, uses `adb install -r`, and verifies the fixture DNA, host and persistent identity after force-stop.
+
+```sh
+rustup target add aarch64-linux-android --toolchain 1.96.1
+ANDROID_ABIS=arm64-v8a CARGO_PROFILE_RELEASE_OPT_LEVEL=0 \
+  CARGO_PROFILE_RELEASE_STRIP=symbols IMPOSTER_APK_BUILD_DIR="$PWD/target/imposter-arm64" \
+  bash scripts/build-imposter-apk.sh "$REL" "$MANIFEST_SHA"
+
+python3 scripts/emulator/test-imposter-probe.py --physical-device --serial "$SERIAL" \
+  --apk target/imposter-arm64/outputs/apk/debug/app-debug.apk \
+  --deployment "$REL/frontend/deployment.json"
+
+PID=$(adb -s "$SERIAL" shell pidof dev.holochain.imposter.mobile | tr -d '\r')
+adb -s "$SERIAL" logcat -d --pid="$PID" > imposter-s23-startup.log
+```
+
+Use a dedicated fixture installation. The probe's Android activity exercises local Wasmi and app-private Lair identity. The Linux gateway probe and Android runtime are independent gates.
+
+## Phase 2 recorded results
+
+The native source tested on Linux is `11552154cbaaf2666e985ccd64f262c1e4207725`. The gateway source is `0e88ab60521414374378e8238e7652131da3d3b3`. The reviewed public overlay is Imposter commit `8954a47e305952272ff15a7391489f26b0efc058`. The release manifest and hApp SHA-256 values remain those in the first table.
+
+| Evidence | Result |
+| --- | --- |
+| Reviewed gateway regression and native route tests | `cargo +1.96.1 test --locked --lib -j 2` passed 207 tests, including real WebSocket rejection of an unadmitted agent, an existing browser-only admission, wrong DNA, forged and replayed proofs, unauthorized writes, remote calls, signals and registrations after revocation. An expired signed challenge was rejected separately. |
+| Linux x86-64 Lair and WSS | The exact original hApp executed locally under 0.7.1 Wasmi. The unadmitted conductor was rejected. The gateway and conductor reported successful registration of the exact DNA before and after restart. The independent guest remained `uhCAkK8URgz2GwnLd6jogv96E41cRHzKoeersBjg_uQ93kQlj941v`. With a dedicated CA and matching hostname, native WSS admission passed. The unknown CA and wrong hostname controls failed closed. |
+| Signed custody | The gateway retained six custody receipts in SQLite. The conductor independently verified and persisted six receipts. This fixture had no DHT authorities. |
+| Browser vector control | Node 22.22.0 passed the four pinned canonical, native-role, private-role and sabotage test files. This control exercises the existing browser code. Native HPKE acceptance is pending the genuine Lobby gate. |
+| Native DHT fixture attempt | The official Holochain 0.7.0 release binaries passed their published SHA-256 verification. Both private conductors initialized with the original hApp. The local Iroh TLS probe rejected the fixture relay CA with `UnknownIssuer` despite providing the CA to the child processes. TLS verification stayed enabled. |
+| Genuine HWC Lobby convergence | Pending. The historical fixture archive contains the host public key and no host signing profile. A disposable, host-authorized fixture is required to create a Lobby and independently confirm its roster. The signed native admission and publication custody results do not establish DHT or Lobby convergence. |
+
+The first native build found missing Rust derives on the Lobby wire structs. The corrected locked build passed. The first loopback harness expected the wrong success status from the admin API and was corrected to accept its documented HTTP 204 response. Both controls are covered in the final run.
