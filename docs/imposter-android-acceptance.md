@@ -62,6 +62,8 @@ python3 scripts/emulator/test-imposter-probe.py --serial emulator-5554 \
   --deployment "$REL/frontend/deployment.json"
 ```
 
+Android launch and force-stop acceptance are still pending. The host has no `/dev/kvm` or exposed `vmx`/ `svm` flags. Emulator 37.3.10 reported an unavailable accelerator. Its software mode failed the API 35 AVD's initial disk check on the workspace filesystem. A disposable AVD on shared memory passed the initial check, then reported that creation of the userdata partition needed 7,372.80 MB against 4,984.08 MB available. Both attempts stopped before Android boot.
+
 ## Remaining integration gates
 
 | Gate | Required evidence |
