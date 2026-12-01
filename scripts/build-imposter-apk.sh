@@ -30,8 +30,10 @@ if [ ! -d vendor/wasmer-7.1.0 ] || ! grep -q '^imposter-legacy-grant =' vendor/h
   bash scripts/vendor-holochain.sh
 fi
 
-mkdir -p "$ROOT/target"
-STAGE=$(mktemp -d "$ROOT/target/imposter-apk.XXXXXXXX")
+CARGO_BUILD_ROOT=$(realpath -m "${CARGO_TARGET_DIR:-$ROOT/target}")
+export CARGO_TARGET_DIR="$CARGO_BUILD_ROOT"
+mkdir -p "$CARGO_BUILD_ROOT"
+STAGE=$(mktemp -d "$CARGO_BUILD_ROOT/imposter-apk.XXXXXXXX")
 trap 'rm -rf -- "$STAGE"' EXIT
 mkdir -p "$STAGE/assets"
 cp "$RELEASE/frontend/deployment.json" "$RELEASE/frontend/imposter-browser-poc.happ" "$STAGE/assets/"
@@ -40,16 +42,17 @@ IFS=',' read -ra BUILD_ABIS <<< "$ABIS"
 for abi in "${BUILD_ABIS[@]}"; do
   source "$ROOT/scripts/android-abi-env.sh" "$abi"
   cargo build --locked --release --target "$RUST_TARGET" --lib -p imposter-android-native
-  LIB="$ROOT/target/$RUST_TARGET/release/libimposter_android_native.so"
+  LIB="$CARGO_BUILD_ROOT/$RUST_TARGET/release/libimposter_android_native.so"
   verify_android_elf "$LIB"
   mkdir -p "$STAGE/jniLibs/$ABI"
   cp "$LIB" "$STAGE/jniLibs/$ABI/"
 done
 
 PROJECT="$ROOT/android/imposter-mobile"
+APK_BUILD_ROOT=$(realpath -m "${IMPOSTER_APK_BUILD_DIR:-$PROJECT/app/build}")
 "$GRADLE" --project-dir "$PROJECT" --no-daemon --max-workers=1 assembleDebug \
-  -PandroidAbis="$ABIS" -PimposterStaging="$STAGE"
-APK="$PROJECT/app/build/outputs/apk/debug/app-debug.apk"
+  -PandroidAbis="$ABIS" -PimposterStaging="$STAGE" -PimposterBuildDir="$APK_BUILD_ROOT"
+APK="$APK_BUILD_ROOT/outputs/apk/debug/app-debug.apk"
 python3 "$ROOT/scripts/verify-imposter-apk.py" --release "$RELEASE" \
   --manifest-sha256 "$2" --apk "$APK" --abis "$ABIS"
 printf 'Debug probe APK %s\n' "$APK"

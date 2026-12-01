@@ -15,20 +15,72 @@ pub struct WsCounters {
     pub connects: std::sync::atomic::AtomicU64,
 }
 
+type WebSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
 /// Connect to a linker's conductor endpoint, e.g. `ws://127.0.0.1:8090/conductor/v1`.
 pub async fn connect(
     url: &str,
     counters: std::sync::Arc<WsCounters>,
 ) -> Result<FrameChannel, ProtocolError> {
-    use std::sync::atomic::Ordering::Relaxed;
+    let result = tokio_tungstenite::connect_async_with_config(url, None, true).await;
+    attach(url, counters, result.map(|(ws, _)| ws))
+}
 
-    // TCP_NODELAY: request and response frames are small, and Nagle's
-    // algorithm with delayed ACKs can hold one back for 40 ms.
-    let (ws, _) = tokio_tungstenite::connect_async_with_config(url, None, true)
-        .await
-        .map_err(|e| {
-            ProtocolError::new(ErrorKind::ConnectionClosed, format!("connect {url}: {e}"))
-        })?;
+/// Verify the gateway's certificate and hostname using public roots or an
+/// explicitly configured private fixture CA.
+#[cfg(feature = "verified-wss")]
+pub async fn connect_verified(
+    url: &str,
+    counters: std::sync::Arc<WsCounters>,
+    trust_anchor: Option<&[u8]>,
+) -> Result<FrameChannel, ProtocolError> {
+    use std::sync::Arc;
+    use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+
+    if !url.starts_with("wss://") {
+        return Err(ProtocolError::new(
+            ErrorKind::Rejected,
+            "verified gateway requires WSS",
+        ));
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    if let Some(certificate) = trust_anchor {
+        roots
+            .add(rustls::pki_types::CertificateDer::from(certificate))
+            .map_err(|e| ProtocolError::malformed(format!("invalid gateway trust anchor: {e}")))?;
+    } else {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| ProtocolError::new(ErrorKind::Internal, e.to_string()))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let limits = WebSocketConfig::default()
+        .max_message_size(Some(4 * 1024 * 1024))
+        .max_frame_size(Some(4 * 1024 * 1024));
+    let result = tokio_tungstenite::connect_async_tls_with_config(
+        url,
+        Some(limits),
+        true,
+        Some(tokio_tungstenite::Connector::Rustls(Arc::new(config))),
+    )
+    .await;
+    attach(url, counters, result.map(|(ws, _)| ws))
+}
+
+fn attach(
+    url: &str,
+    counters: std::sync::Arc<WsCounters>,
+    result: Result<WebSocket, tokio_tungstenite::tungstenite::Error>,
+) -> Result<FrameChannel, ProtocolError> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ws = result.map_err(|e| {
+        ProtocolError::new(ErrorKind::ConnectionClosed, format!("connect {url}: {e}"))
+    })?;
     counters.connects.fetch_add(1, Relaxed);
     let (mut sink, mut stream) = ws.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Frame>(256);

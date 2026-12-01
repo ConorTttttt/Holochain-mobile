@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the public Imposter probe status across a force-stop on its disposable AVD."""
+"""Verify the public Imposter probe status across a force-stop on a disposable AVD or an explicitly selected Galaxy S23."""
 import argparse
 import json
 import os
@@ -15,19 +15,26 @@ STATUS = re.compile(
     r"(Created|Restored) agent\s+(uhCAk[A-Za-z0-9_-]{48})\s+"
     r"DNA\s+(uhC0k[A-Za-z0-9_-]{48})\s+Host\s+(uhCAk[A-Za-z0-9_-]{48})"
 )
-UI_PATH = "/sdcard/imposter-probe-window.xml"
+UI_PATH = "/data/local/tmp/imposter-probe-window.xml"
 
 
-def run_suite(adb, serial, apk, deployment):
+def run_suite(adb, serial, apk, deployment, physical_device=False):
     def run(*args, timeout=45):
         return subprocess.check_output([adb, "-s", serial, *args], timeout=timeout, text=True)
 
-    if not re.fullmatch(r"emulator-\d+", serial):
-        raise ValueError("Explicitly select the disposable Imposter emulator")
-    if run("shell", "getprop", "ro.kernel.qemu").strip() != "1":
-        raise ValueError("The target did not identify as an emulator")
-    if run("emu", "avd", "name").splitlines()[0].strip() != AVD_NAME:
-        raise ValueError(f"Use the dedicated {AVD_NAME} AVD")
+    simulated = run("shell", "getprop", "ro.kernel.qemu").strip() == "1"
+    model = run("shell", "getprop", "ro.product.model").strip()
+    if physical_device:
+        if simulated or not re.fullmatch(r"SM-S91[168][A-Z0-9/]*", model):
+            raise ValueError("Explicitly select a physical Galaxy S23 series device")
+        abi_list = run("shell", "getprop", "ro.product.cpu.abilist").strip().split(",")
+        if "arm64-v8a" not in abi_list:
+            raise ValueError("The device did not report arm64-v8a")
+    else:
+        if not re.fullmatch(r"emulator-\d+", serial) or not simulated:
+            raise ValueError("Explicitly select the disposable Imposter emulator")
+        if run("emu", "avd", "name").splitlines()[0].strip() != AVD_NAME:
+            raise ValueError(f"Use the dedicated {AVD_NAME} AVD")
 
     run("install", "-r", apk, timeout=120)
 
@@ -53,12 +60,13 @@ def run_suite(adb, serial, apk, deployment):
     resumed = launch_and_wait()
     if resumed["state"] != "Restored" or resumed["agent"] != first["agent"]:
         raise ValueError("The same Android identity must survive force-stop and relaunch")
-    return {"serial": serial, "first": first, "resumed": resumed}
+    return {"model": model, "physical_device": physical_device, "first": first, "resumed": resumed}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", required=True)
+    parser.add_argument("--physical-device", action="store_true", help="Allow a directly selected Galaxy S23")
     parser.add_argument("--apk", required=True, type=Path)
     parser.add_argument("--deployment", required=True, type=Path)
     args = parser.parse_args()
@@ -66,7 +74,7 @@ def main():
     try:
         evidence = run_suite(
             sdk / "platform-tools/adb", args.serial, args.apk.resolve(),
-            json.loads(args.deployment.read_bytes()),
+            json.loads(args.deployment.read_bytes()), args.physical_device,
         )
     except (OSError, ValueError, TimeoutError, subprocess.SubprocessError) as error:
         parser.exit(1, f"{error}\n")

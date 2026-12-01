@@ -88,6 +88,8 @@ pub struct H2hcOptions {
     pub hello: Hello,
     /// Pin the linker's receipt-signing key. Strongly recommended.
     pub expected_linker: Option<LinkerId>,
+    /// Opt in to the restricted native admission protocol for this exact DNA.
+    pub native_admission_dna: Option<DnaHash>,
     pub handshake_timeout: Duration,
     pub source_policy: SourcePolicy,
     pub acceptance_log: Arc<dyn AcceptanceLog>,
@@ -101,6 +103,7 @@ impl Default for H2hcOptions {
                 session_token: None,
             },
             expected_linker: None,
+            native_admission_dna: None,
             handshake_timeout: Duration::from_secs(10),
             source_policy: SourcePolicy::default(),
             acceptance_log: Arc::new(MemoryAcceptanceLog::default()),
@@ -150,7 +153,18 @@ impl H2hcP2p {
         connector: Connector,
         options: H2hcOptions,
     ) -> HolochainP2pResult<DynHcP2p> {
-        let inbound = Arc::new(Inbound::new(keystore));
+        let native_admission = options
+            .native_admission_dna
+            .map(|dna| {
+                options
+                    .expected_linker
+                    .map(|linker| (linker, dna))
+                    .ok_or_else(|| {
+                        HolochainP2pError::other("native admission requires a pinned linker")
+                    })
+            })
+            .transpose()?;
+        let inbound = Arc::new(Inbound::new(keystore, native_admission));
         let link = Link::start(
             connector,
             options.hello,

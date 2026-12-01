@@ -18,14 +18,19 @@ pub(crate) struct Inbound {
     keystore: MetaLairClient,
     /// Agents the conductor has joined through this adapter, by DNA.
     joined: Mutex<HashSet<(DnaHash, AgentPubKey)>>,
+    native_admission: Option<(LinkerId, DnaHash)>,
 }
 
 impl Inbound {
-    pub(crate) fn new(keystore: MetaLairClient) -> Self {
+    pub(crate) fn new(
+        keystore: MetaLairClient,
+        native_admission: Option<(LinkerId, DnaHash)>,
+    ) -> Self {
         Self {
             handler: OnceLock::new(),
             keystore,
             joined: Mutex::new(HashSet::new()),
+            native_admission,
         }
     }
 
@@ -57,6 +62,37 @@ impl Inbound {
             .count()
     }
 
+    fn permits_cell(&self, dna: &DnaHash, agent: &AgentPubKey) -> bool {
+        self.joined
+            .lock()
+            .unwrap()
+            .contains(&(dna.clone(), agent.clone()))
+    }
+
+    async fn sign_native_admission(
+        &self,
+        challenge: NativeAdmissionChallenge,
+    ) -> Result<Reply, ProtocolError> {
+        let now_ms = kitsune2_api::Timestamp::now().as_micros() / 1000;
+        if self.native_admission.as_ref() != Some(&(challenge.linker, challenge.dna.clone()))
+            || !self.permits_cell(&challenge.dna, &challenge.agent)
+            || !(now_ms..=now_ms.saturating_add(NATIVE_ADMISSION_LIFETIME_MS))
+                .contains(&challenge.expires_at_ms)
+        {
+            return Err(ProtocolError::new(
+                ErrorKind::Rejected,
+                "invalid native admission challenge",
+            ));
+        }
+        let message = challenge.signing_bytes();
+        let signature = self
+            .keystore
+            .sign(challenge.agent, message.into())
+            .await
+            .map_err(|e| ProtocolError::new(ErrorKind::Internal, e.to_string()))?;
+        Ok(Reply::NativeAdmissionSignature(signature))
+    }
+
     fn handler(&self) -> Result<&DynHcP2pHandler, ProtocolError> {
         self.handler.get().ok_or_else(|| {
             ProtocolError::new(
@@ -77,12 +113,7 @@ impl Inbound {
         let refuse = |m: String| ProtocolError::new(ErrorKind::Rejected, m);
         let agent = AgentPubKey::from_k2_agent(&info.agent);
         let dna = DnaHash::from_k2_space(&info.space);
-        if !self
-            .joined
-            .lock()
-            .unwrap()
-            .contains(&(dna.clone(), agent.clone()))
-        {
+        if !self.permits_cell(&dna, &agent) {
             return Err(ProtocolError::new(
                 ErrorKind::NotJoined,
                 format!("{agent} has not joined {dna} through this linker"),
@@ -116,6 +147,10 @@ impl InboundHandler for Inbound {
     fn call(&self, body: Call) -> BoxFuture<'_, Result<Reply, ProtocolError>> {
         Box::pin(async move {
             match body {
+                Call::NativeAdmission(challenge) => self.sign_native_admission(challenge).await,
+                Call::CallRemote { .. } if self.native_admission.is_some() => Err(
+                    ProtocolError::new(ErrorKind::Rejected, "native remote calls are disabled"),
+                ),
                 Call::CallRemote {
                     dna_hash,
                     to_agent,
@@ -144,6 +179,9 @@ impl InboundHandler for Inbound {
 
     fn notify(&self, body: Notification) -> BoxFuture<'_, ()> {
         Box::pin(async move {
+            if self.native_admission.is_some() {
+                return;
+            }
             let Ok(handler) = self.handler() else {
                 tracing::debug!("dropping notification before handler registration");
                 return;
@@ -188,11 +226,18 @@ impl InboundHandler for Inbound {
                     to_agent,
                     receipts,
                     ..
-                } => self
-                    .handler()?
-                    .handle_validation_receipts_received(dna_hash, to_agent, receipts)
-                    .await
-                    .map_err(|e| ProtocolError::new(ErrorKind::Internal, e.to_string())),
+                } => {
+                    if self.native_admission.is_some() && !self.permits_cell(&dna_hash, &to_agent) {
+                        return Err(ProtocolError::new(
+                            ErrorKind::NotJoined,
+                            "receipt targets another cell",
+                        ));
+                    }
+                    self.handler()?
+                        .handle_validation_receipts_received(dna_hash, to_agent, receipts)
+                        .await
+                        .map_err(|e| ProtocolError::new(ErrorKind::Internal, e.to_string()))
+                }
             }
         })
     }

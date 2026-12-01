@@ -1,7 +1,8 @@
 use anyhow::{ensure, Context, Result};
+use futures::future::BoxFuture;
 use h2hc_conductor::{build_phone_conductor, Connector, H2hcOptions};
-use h2hc_p2p::ws::WsCounters;
-use h2hc_protocol::{ErrorKind, LinkerId, ProtocolError};
+use h2hc_p2p::{ws::WsCounters, AcceptanceLog};
+use h2hc_protocol::{AcceptanceBody, AcceptanceReceipt, ErrorKind, LinkerId, ProtocolError};
 use holochain::conductor::config::{ConductorConfig, KeystoreConfig, WasmBackend};
 use holochain::conductor::ConductorHandle;
 use holochain::prelude::*;
@@ -11,7 +12,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use url::{Host, Url};
 
@@ -89,7 +90,103 @@ impl VerifiedRelease {
 
 pub enum Network {
     Offline,
-    LoopbackFixture { url: Url, linker: LinkerId },
+    LoopbackFixture {
+        url: Url,
+        linker: LinkerId,
+    },
+    Authenticated {
+        url: Url,
+        linker: LinkerId,
+        trust_anchor: Option<Vec<u8>>,
+    },
+    #[cfg(not(target_os = "android"))]
+    AuthenticatedLoopback {
+        url: Url,
+        linker: LinkerId,
+    },
+}
+
+#[derive(Debug)]
+struct ReceiptLog(PathBuf);
+
+impl AcceptanceLog for ReceiptLog {
+    fn record(
+        &self,
+        receipt: AcceptanceReceipt,
+        body: AcceptanceBody,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        let path = self.0.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                fs::create_dir_all(&path)?;
+                let digest = Sha256::digest(&receipt.body);
+                let mut file = tempfile::NamedTempFile::new_in(&path)?;
+                serde_json::to_writer(file.as_file_mut(), &receipt)?;
+                file.as_file().sync_all()?;
+                file.persist(path.join(format!("{}-{digest:x}.json", body.seq)))?;
+                fs::File::open(&path)?.sync_all()?;
+                fs::File::open(
+                    path.parent()
+                        .context("receipt log has no parent directory")?,
+                )?
+                .sync_all()?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct LobbyQuery {
+    expected_lobby: ActionHash,
+    expected_role_commit: Option<ActionHash>,
+    expected_recipient: Option<AgentPubKey>,
+    expected_seat: Option<u16>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LobbyView {
+    dna: DnaHash,
+    host: AgentPubKey,
+    network_seed: String,
+    lobby_action: ActionHash,
+    lobby: LobbyCode,
+    seats: Vec<LobbySeat>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LobbyCode {
+    code: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LobbySeat {
+    agent: AgentPubKey,
+    join_action: ActionHash,
+}
+
+#[derive(Debug, Serialize)]
+struct LobbyJoin<'a> {
+    code: &'a str,
+    display_name: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+struct PlayerJoin {
+    lobby: ActionHash,
+    player: AgentPubKey,
+    display_name: String,
+}
+
+#[derive(Serialize)]
+pub struct LobbyEvidence {
+    pub lobby: String,
+    pub host: String,
+    pub seats: Vec<String>,
+    pub join_action: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -154,20 +251,39 @@ impl Runtime {
             }
             Network::LoopbackFixture { url, linker } => {
                 validate_fixture_url(&url)?;
-                let url = url.to_string();
-                let counters = Arc::new(WsCounters::default());
-                let connector: Connector = Arc::new(move || {
-                    let url = url.clone();
-                    let counters = counters.clone();
-                    Box::pin(async move { h2hc_p2p::ws::connect(&url, counters).await })
-                });
+                let (connector, options) = gateway_connection(url, linker, None);
+                (connector, options, "loopback-fixture")
+            }
+            Network::Authenticated {
+                url,
+                linker,
+                trust_anchor,
+            } => {
+                ensure!(
+                    url.scheme() == "wss" && url.host().is_some() && exact_conductor_path(&url),
+                    "configure a verified wss:// /conductor/v1 endpoint"
+                );
+                ensure!(
+                    trust_anchor
+                        .as_ref()
+                        .is_none_or(|cert| (1..=65_536).contains(&cert.len())),
+                    "invalid size for gateway trust anchor"
+                );
+                let (connector, options) = gateway_connection(url, linker, trust_anchor);
                 (
                     connector,
-                    H2hcOptions {
-                        expected_linker: Some(linker),
-                        ..Default::default()
-                    },
-                    "loopback-fixture",
+                    authenticated_options(options, root, &release),
+                    "authenticated",
+                )
+            }
+            #[cfg(not(target_os = "android"))]
+            Network::AuthenticatedLoopback { url, linker } => {
+                validate_fixture_url(&url)?;
+                let (connector, options) = gateway_connection(url, linker, None);
+                (
+                    connector,
+                    authenticated_options(options, root, &release),
+                    "authenticated-loopback",
                 )
             }
         };
@@ -342,6 +458,28 @@ impl Runtime {
             .context("execute a local ping on the exact release Wasm")
     }
 
+    pub async fn check_gateway_admission(&self) -> Result<()> {
+        ensure!(
+            matches!(
+                self.status.network,
+                "authenticated" | "authenticated-loopback"
+            ),
+            "authenticated gateway is disabled"
+        );
+        // The conductor can enable a cell while its asynchronous network join
+        // fails. Require the linker's explicit Join acknowledgement for this probe.
+        self.conductor
+            .holochain_p2p()
+            .join(
+                self.cell.dna_hash().clone(),
+                self.cell.agent_pubkey().clone(),
+                None,
+                None,
+            )
+            .await
+            .context("register the exact native cell with the authenticated gateway")
+    }
+
     pub async fn check_game_read(&self) -> Result<()> {
         ensure!(
             self.status.network == "loopback-fixture",
@@ -366,10 +504,165 @@ impl Runtime {
         Ok(())
     }
 
+    async fn read_lobby(&self, lobby: &ActionHash) -> Result<LobbyView> {
+        let view: LobbyView = self
+            .conductor
+            .easy_call_zome(
+                self.cell.agent_pubkey(),
+                None,
+                self.cell.clone(),
+                ROLE,
+                "get_authoritative_game_view",
+                LobbyQuery {
+                    expected_lobby: lobby.clone(),
+                    expected_role_commit: None,
+                    expected_recipient: None,
+                    expected_seat: None,
+                },
+            )
+            .await
+            .context("read authoritative browser Lobby")?;
+        ensure!(
+            &view.lobby_action == lobby
+                && &view.dna == self.cell.dna_hash()
+                && AgentPubKeyB64::from(view.host.clone()).to_string() == self.status.host
+                && view.network_seed == self.status.network_seed,
+            "native Lobby does not match the verified deployment and expected action"
+        );
+        Ok(view)
+    }
+
+    pub async fn join_lobby(
+        &self,
+        expected_action: ActionHashB64,
+        code: &str,
+        display_name: &str,
+    ) -> Result<LobbyEvidence> {
+        ensure!(
+            matches!(
+                self.status.network,
+                "authenticated" | "authenticated-loopback"
+            ),
+            "enable the authenticated native gateway before joining a Lobby"
+        );
+        ensure!(code.len() <= 128 && !code.is_empty(), "invalid Lobby code");
+        ensure!(
+            (1..=32).contains(&display_name.len()),
+            "invalid display name"
+        );
+        let lobby = ActionHash::from(expected_action);
+        let before = self.read_lobby(&lobby).await?;
+        ensure!(
+            before.lobby.code == code,
+            "code does not identify the expected Lobby"
+        );
+        let record: Record = self
+            .conductor
+            .easy_call_zome(
+                self.cell.agent_pubkey(),
+                None,
+                self.cell.clone(),
+                ROLE,
+                "join_browser_lobby",
+                LobbyJoin { code, display_name },
+            )
+            .await
+            .context("commit the native PlayerJoin record")?;
+        let join_action = record.action_address();
+        let Entry::App(entry) = record
+            .entry()
+            .as_option()
+            .context("PlayerJoin lacks entry")?
+        else {
+            anyhow::bail!("PlayerJoin has unexpected entry type");
+        };
+        let bytes: SerializedBytes = entry.clone().into();
+        let join: PlayerJoin =
+            holochain_serialized_bytes::decode(bytes.bytes()).context("decode PlayerJoin entry")?;
+        ensure!(
+            record.action().author() == self.cell.agent_pubkey()
+                && &join.player == self.cell.agent_pubkey()
+                && join.lobby == lobby
+                && !join.display_name.is_empty(),
+            "native PlayerJoin does not bind the expected Lobby and agent"
+        );
+        let view = self.read_lobby(&lobby).await?;
+        ensure!(
+            view.seats
+                .iter()
+                .any(|seat| &seat.agent == self.cell.agent_pubkey()
+                    && &seat.join_action == join_action),
+            "native roster has not observed the exact PlayerJoin"
+        );
+        Ok(LobbyEvidence {
+            lobby: ActionHashB64::from(lobby).to_string(),
+            host: AgentPubKeyB64::from(view.host).to_string(),
+            seats: view
+                .seats
+                .into_iter()
+                .map(|seat| AgentPubKeyB64::from(seat.agent).to_string())
+                .collect(),
+            join_action: ActionHashB64::from(join_action.clone()).to_string(),
+        })
+    }
+
     pub async fn shutdown(self) -> Result<()> {
         self.conductor.shutdown().await??;
         Ok(())
     }
+}
+
+fn gateway_connection(
+    url: Url,
+    linker: LinkerId,
+    trust_anchor: Option<Vec<u8>>,
+) -> (Connector, H2hcOptions) {
+    let verify_tls = url.scheme() == "wss";
+    let trust_anchor = trust_anchor.map(Arc::<[u8]>::from);
+    let url = url.to_string();
+    let counters = Arc::new(WsCounters::default());
+    let connector: Connector = Arc::new(move || {
+        let url = url.clone();
+        let counters = counters.clone();
+        let trust_anchor = trust_anchor.clone();
+        Box::pin(async move {
+            let connect = async {
+                if verify_tls {
+                    h2hc_p2p::ws::connect_verified(&url, counters, trust_anchor.as_deref()).await
+                } else {
+                    h2hc_p2p::ws::connect(&url, counters).await
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), connect)
+                .await
+                .map_err(|_| {
+                    ProtocolError::new(ErrorKind::Timeout, "gateway connection timed out")
+                })?
+        })
+    });
+    let options = H2hcOptions {
+        expected_linker: Some(linker),
+        ..Default::default()
+    };
+    (connector, options)
+}
+
+fn authenticated_options(
+    mut options: H2hcOptions,
+    root: &Path,
+    release: &VerifiedRelease,
+) -> H2hcOptions {
+    options.native_admission_dna = Some(release.deployment.dna_hash.clone().into());
+    options.acceptance_log = Arc::new(ReceiptLog(root.join("imposter-custody-receipts")));
+    options
+}
+
+fn exact_conductor_path(url: &Url) -> bool {
+    url.path() == "/conductor/v1"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
 }
 
 fn validate_fixture_url(url: &Url) -> Result<()> {
@@ -379,13 +672,7 @@ fn validate_fixture_url(url: &Url) -> Result<()> {
         _ => false,
     };
     ensure!(
-        loopback
-            && url.scheme() == "ws"
-            && url.path() == "/conductor/v1"
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none(),
+        loopback && url.scheme() == "ws" && exact_conductor_path(url),
         "only the disposable loopback /conductor/v1 fixture is supported"
     );
     Ok(())

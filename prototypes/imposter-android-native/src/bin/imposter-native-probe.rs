@@ -10,8 +10,8 @@ use std::path::PathBuf;
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     ensure!(
-        args.len() == 4 || args.len() == 6,
-        "usage: imposter-native-probe <data-dir> <passphrase-file> <happ> <deployment.json> [<loopback-linker-url> <base64-linker-key>]"
+        matches!(args.len(), 4 | 6 | 7 | 10),
+        "usage: imposter-native-probe <data-dir> <passphrase-file> <happ> <deployment.json> [<loopback-linker-url> <base64-linker-key> | --gateway|--gateway-loopback <url> <base64-linker-key> [<lobby-action> <lobby-code> <display-name>]]"
     );
     let data_dir = PathBuf::from(&args[0]);
     let passphrase_file = PathBuf::from(&args[1]);
@@ -25,21 +25,39 @@ async fn main() -> Result<()> {
         );
     }
     let release = VerifiedRelease::verify(fs::read(&args[2])?, &fs::read(&args[3])?).await?;
-    let network = if let [_, _, _, _, url, key] = args.as_slice() {
-        let key = base64::engine::general_purpose::STANDARD
-            .decode(key.to_str().context("invalid linker key argument")?)?;
-        Network::LoopbackFixture {
-            url: url
-                .to_str()
-                .context("invalid linker URL argument")?
-                .parse()?,
-            linker: LinkerId(
-                key.try_into()
-                    .map_err(|_| anyhow::anyhow!("expected a 32-byte linker key"))?,
-            ),
+    let arg = |index: usize| args[index].to_str().context("invalid UTF-8 argument");
+    let linker = |index| -> Result<LinkerId> {
+        let key = base64::engine::general_purpose::STANDARD.decode(arg(index)?)?;
+        Ok(LinkerId(key.try_into().map_err(|_| {
+            anyhow::anyhow!("expected a 32-byte linker key")
+        })?))
+    };
+    let network = match args.len() {
+        4 => Network::Offline,
+        6 => Network::LoopbackFixture {
+            url: arg(4)?.parse()?,
+            linker: linker(5)?,
+        },
+        _ => {
+            let url = arg(5)?.parse()?;
+            let linker = linker(6)?;
+            match arg(4)? {
+                "--gateway" => {
+                    let trust_anchor = std::env::var_os("IMPOSTER_GATEWAY_CA_DER")
+                        .map(fs::read)
+                        .transpose()
+                        .context("read explicitly configured gateway CA")?;
+                    Network::Authenticated {
+                        url,
+                        linker,
+                        trust_anchor,
+                    }
+                }
+                #[cfg(not(target_os = "android"))]
+                "--gateway-loopback" => Network::AuthenticatedLoopback { url, linker },
+                _ => anyhow::bail!("expected --gateway or --gateway-loopback"),
+            }
         }
-    } else {
-        Network::Offline
     };
     let passphrase = sodoken::LockedArray::from(fs::read(passphrase_file)?);
     let host = Runtime::start(&data_dir, passphrase, release, network).await?;
@@ -53,11 +71,34 @@ async fn main() -> Result<()> {
         }
     }
     .await;
+    let admission = async {
+        if matches!(
+            host.status.network,
+            "authenticated" | "authenticated-loopback"
+        ) {
+            host.check_gateway_admission().await?;
+            Ok::<_, anyhow::Error>("passed")
+        } else {
+            Ok("skipped")
+        }
+    }
+    .await;
+    let lobby = async {
+        if admission.is_err() {
+            return Ok(None);
+        }
+        if args.len() == 10 {
+            let evidence = host.join_lobby(arg(7)?.parse()?, arg(8)?, arg(9)?).await?;
+            return Ok::<_, anyhow::Error>(Some(evidence));
+        }
+        Ok(None)
+    }
+    .await;
     let status = host.status.clone();
     host.shutdown().await?;
     println!(
         "{}",
-        json!({"runtime": status, "local_wasm_ping": "passed", "get_game_state": read?})
+        json!({"runtime": status, "local_wasm_ping": "passed", "get_game_state": read?, "gateway_admission": admission?, "lobby": lobby?})
     );
     Ok(())
 }
